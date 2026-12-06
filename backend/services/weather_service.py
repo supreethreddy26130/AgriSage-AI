@@ -272,6 +272,7 @@ def _fetch_current_and_seven_day_forecast(latitude, longitude):
     }
 
 
+
 def get_current_and_seven_day_forecast(latitude, longitude):
     """
     Return current and seven-day weather forecast.
@@ -282,56 +283,52 @@ def get_current_and_seven_day_forecast(latitude, longitude):
     4. If Open-Meteo fails, use saved data up to six hours old.
     """
 
+    global _FORECAST_TABLE_READY
+
     latitude = float(latitude)
     longitude = float(longitude)
 
     if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
         raise ValueError("Invalid location coordinates.")
 
-    # Group nearby coordinates to reduce unnecessary API calls.
-    cache_key = (
-        f"{round(latitude, 2)}:{round(longitude, 2)}"
-    )
-
+    cache_key = f"{round(latitude, 2)}:{round(longitude, 2)}"
     current_time = time.time()
 
     with _FORECAST_CACHE_LOCK:
 
         cached_entry = _FORECAST_CACHE.get(cache_key)
 
-        # Check in-memory cache first.
+        # Return fresh in-memory cache.
         if cached_entry:
-
             cache_age = current_time - cached_entry["timestamp"]
 
             if cache_age < _FORECAST_CACHE_TTL:
                 print("Returning in-memory forecast:", cache_key)
                 return cached_entry["data"]
 
-                # Ensure the TiDB forecast cache table exists.
-        global _FORECAST_TABLE_READY
-
+        # Ensure TiDB cache table exists.
         if not _FORECAST_TABLE_READY:
             _FORECAST_TABLE_READY = _create_forecast_cache_table()
 
-        # Check persistent TiDB cache.
-        database_entry = _get_database_forecast(cache_key)
+        # Read persistent cache from TiDB.
+        database_entry = None
+
+        if _FORECAST_TABLE_READY:
+            database_entry = _get_database_forecast(cache_key)
+
         if database_entry:
-
-            cached_entry = database_entry
-
-            # Refresh the in-memory copy.
-            _FORECAST_CACHE[cache_key] = {
+            cached_entry = {
                 "timestamp": database_entry["timestamp"],
                 "data": database_entry["data"]
             }
+
+            _FORECAST_CACHE[cache_key] = cached_entry
 
             if database_entry["age"] < _FORECAST_CACHE_TTL:
                 print("Returning fresh TiDB forecast:", cache_key)
                 return database_entry["data"]
 
         try:
-
             print("Fetching forecast from Open-Meteo:", cache_key)
 
             forecast = _fetch_current_and_seven_day_forecast(
@@ -339,19 +336,22 @@ def get_current_and_seven_day_forecast(latitude, longitude):
                 longitude
             )
 
-            # Save in memory.
-            _FORECAST_CACHE[cache_key] = {
+            # Update in-memory cache.
+            new_entry = {
                 "timestamp": time.time(),
                 "data": forecast
             }
 
-            # Save in TiDB.
-            _save_database_forecast(
-                cache_key,
-                latitude,
-                longitude,
-                forecast
-            )
+            _FORECAST_CACHE[cache_key] = new_entry
+
+            # Save successful forecast in TiDB.
+            if _FORECAST_TABLE_READY:
+                _save_database_forecast(
+                    cache_key,
+                    latitude,
+                    longitude,
+                    forecast
+                )
 
             print("Forecast successfully cached:", cache_key)
 
@@ -361,7 +361,7 @@ def get_current_and_seven_day_forecast(latitude, longitude):
 
             print("Open-Meteo forecast request failed:", repr(error))
 
-            # Use saved forecast if it is not older than six hours.
+            # Use cached data if it is less than six hours old.
             if cached_entry:
 
                 cache_age = time.time() - cached_entry["timestamp"]
@@ -375,7 +375,7 @@ def get_current_and_seven_day_forecast(latitude, longitude):
 
                     return cached_entry["data"]
 
-            # No usable saved forecast exists.
+            print("No usable cached forecast is available.")
             raise
 
 def get_location_coordinates(location):
