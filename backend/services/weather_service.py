@@ -23,9 +23,16 @@ FORECAST_API_URL = "https://api.open-meteo.com/v1/forecast"
 _FORECAST_CACHE = {}
 _FORECAST_CACHE_LOCK = threading.Lock()
 
-_FORECAST_CACHE_TTL = 15 * 60
-_FORECAST_STALE_MAX_AGE = 6 * 60 * 60
+# Keep fresh forecasts in memory for 30 minutes.
+_FORECAST_CACHE_TTL = 30 * 60
+
+# Allow cached forecasts up to 24 hours old during API failures.
+_FORECAST_STALE_MAX_AGE = 24 * 60 * 60
+
 _FORECAST_TABLE_READY = False
+
+# Prevent repeated API requests after an HTTP 429 response.
+_FORECAST_RATE_LIMITED_UNTIL = 0
 
 
 def _create_forecast_cache_table():
@@ -273,6 +280,7 @@ def _fetch_current_and_seven_day_forecast(latitude, longitude):
 
 
 
+
 def get_current_and_seven_day_forecast(latitude, longitude):
     """
     Return current and seven-day weather forecast.
@@ -280,10 +288,12 @@ def get_current_and_seven_day_forecast(latitude, longitude):
     1. Check in-memory cache.
     2. Check persistent TiDB cache.
     3. Fetch fresh data from Open-Meteo.
-    4. If Open-Meteo fails, use saved data up to six hours old.
+    4. If API fails or is rate-limited, use saved data
+       up to 24 hours old.
     """
 
     global _FORECAST_TABLE_READY
+    global _FORECAST_RATE_LIMITED_UNTIL
 
     latitude = float(latitude)
     longitude = float(longitude)
@@ -298,23 +308,28 @@ def get_current_and_seven_day_forecast(latitude, longitude):
 
         cached_entry = _FORECAST_CACHE.get(cache_key)
 
-        # Return fresh in-memory cache.
+        # 1. Check fresh in-memory cache.
         if cached_entry:
             cache_age = current_time - cached_entry["timestamp"]
 
             if cache_age < _FORECAST_CACHE_TTL:
-                print("Returning in-memory forecast:", cache_key)
+                print(
+                    "Returning in-memory forecast:",
+                    cache_key,
+                    "Age:",
+                    round(cache_age / 60, 1),
+                    "minutes"
+                )
                 return cached_entry["data"]
 
-        # Ensure TiDB cache table exists.
+        # 2. Initialize persistent cache table if necessary.
         if not _FORECAST_TABLE_READY:
             _FORECAST_TABLE_READY = _create_forecast_cache_table()
 
-        # Read persistent cache from TiDB.
-        database_entry = None
-
-        if _FORECAST_TABLE_READY:
-            database_entry = _get_database_forecast(cache_key)
+        # Try reading TiDB even if table initialization failed.
+        # This also helps if the table already exists but creation
+        # was unsuccessful for another reason.
+        database_entry = _get_database_forecast(cache_key)
 
         if database_entry:
             cached_entry = {
@@ -324,10 +339,50 @@ def get_current_and_seven_day_forecast(latitude, longitude):
 
             _FORECAST_CACHE[cache_key] = cached_entry
 
+            print(
+                "TiDB forecast found:",
+                cache_key,
+                "Age:",
+                round(database_entry["age"] / 60, 1),
+                "minutes"
+            )
+
             if database_entry["age"] < _FORECAST_CACHE_TTL:
-                print("Returning fresh TiDB forecast:", cache_key)
+                print("Returning fresh TiDB forecast.")
                 return database_entry["data"]
 
+        else:
+            print("No saved TiDB forecast found:", cache_key)
+
+        # 3. Check whether Open-Meteo recently rate-limited us.
+        current_time = time.time()
+
+        if current_time < _FORECAST_RATE_LIMITED_UNTIL:
+            remaining = int(_FORECAST_RATE_LIMITED_UNTIL - current_time)
+
+            print(
+                "Open-Meteo rate-limit cooldown active.",
+                "Remaining seconds:",
+                remaining
+            )
+
+            if cached_entry:
+                cache_age = current_time - cached_entry["timestamp"]
+
+                if cache_age < _FORECAST_STALE_MAX_AGE:
+                    print(
+                        "Returning stale cached forecast:",
+                        round(cache_age / 60, 1),
+                        "minutes old"
+                    )
+                    return cached_entry["data"]
+
+            raise requests.exceptions.HTTPError(
+                "Open-Meteo rate limit cooldown is active "
+                "and no usable cached forecast is available."
+            )
+
+        # 4. Request fresh forecast.
         try:
             print("Fetching forecast from Open-Meteo:", cache_key)
 
@@ -335,6 +390,9 @@ def get_current_and_seven_day_forecast(latitude, longitude):
                 latitude,
                 longitude
             )
+
+            # Reset rate-limit cooldown after success.
+            _FORECAST_RATE_LIMITED_UNTIL = 0
 
             # Update in-memory cache.
             new_entry = {
@@ -359,24 +417,59 @@ def get_current_and_seven_day_forecast(latitude, longitude):
 
         except requests.exceptions.RequestException as error:
 
-            print("Open-Meteo forecast request failed:", repr(error))
+            print(
+                "Open-Meteo forecast request failed:",
+                repr(error)
+            )
 
-            # Use cached data if it is less than six hours old.
+            # 5. If the API returned HTTP 429, start cooldown.
+            if (
+                isinstance(error, requests.exceptions.HTTPError)
+                and error.response is not None
+                and error.response.status_code == 429
+            ):
+                retry_after = error.response.headers.get("Retry-After")
+
+                try:
+                    cooldown = int(retry_after) if retry_after else 120
+                except (ValueError, TypeError):
+                    cooldown = 120
+
+                # Never use a cooldown shorter than 60 seconds.
+                cooldown = max(60, cooldown)
+
+                _FORECAST_RATE_LIMITED_UNTIL = (
+                    time.time() + cooldown
+                )
+
+                print(
+                    "Open-Meteo returned 429.",
+                    "Cooldown seconds:",
+                    cooldown
+                )
+
+            # 6. Use the last saved forecast if it is not too old.
             if cached_entry:
 
                 cache_age = time.time() - cached_entry["timestamp"]
 
-                if cache_age < _FORECAST_STALE_MAX_AGE:
+                print(
+                    "Cached forecast age:",
+                    round(cache_age / 60, 1),
+                    "minutes"
+                )
 
+                if cache_age < _FORECAST_STALE_MAX_AGE:
                     print(
-                        "Returning saved forecast. Age in minutes:",
-                        round(cache_age / 60, 1)
+                        "Returning saved forecast as fallback:",
+                        cache_key
                     )
 
                     return cached_entry["data"]
 
             print("No usable cached forecast is available.")
             raise
+
 
 def get_location_coordinates(location):
     """
