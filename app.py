@@ -50,12 +50,16 @@ def load_javascript():
     return send_from_directory("frontend", "script.js")
 
 
+
 @app.route("/search-location")
 def search_location():
     query = request.args.get("q", "").strip()
     if len(query) < 2:
         return jsonify({"suggestions": []})
 
+    suggestions = []
+
+    # First attempt: Photon location search
     try:
         response = requests.get(
             "https://photon.komoot.io/api/",
@@ -64,16 +68,17 @@ def search_location():
             timeout=15,
         )
         response.raise_for_status()
-        suggestions = []
 
         for feature in response.json().get("features", []):
             props = feature.get("properties", {})
             coords = feature.get("geometry", {}).get("coordinates", [])
+
             if len(coords) < 2:
                 continue
 
             country = str(props.get("country", "")).lower()
             country_code = str(props.get("countrycode", "")).lower()
+
             if country != "india" and country_code != "in":
                 continue
 
@@ -96,12 +101,54 @@ def search_location():
                 "longitude": coords[0],
             })
 
-        suggestions.sort(key=lambda item: item["name"].lower() != query.lower())
-        return jsonify({"suggestions": suggestions})
-
     except requests.exceptions.RequestException as error:
-        print("Location search error:", error)
-        return jsonify({"error": "Unable to search locations."}), 503
+        print("Photon unavailable; trying Open-Meteo:", error)
+
+    # Backup: Open-Meteo Geocoding
+    if not suggestions:
+        try:
+            response = requests.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={
+                    "name": query,
+                    "count": 20,
+                    "language": "en",
+                    "format": "json",
+                    "countryCode": "IN",
+                },
+                timeout=15,
+            )
+            response.raise_for_status()
+
+            for place in response.json().get("results", []):
+                name = place.get("name", "")
+                latitude = place.get("latitude")
+                longitude = place.get("longitude")
+
+                if not name or latitude is None or longitude is None:
+                    continue
+
+                suggestions.append({
+                    "name": name,
+                    "district": place.get("admin2", ""),
+                    "county": place.get("admin3", ""),
+                    "state": place.get("admin1", ""),
+                    "place_type": place.get("feature_code", ""),
+                    "latitude": latitude,
+                    "longitude": longitude,
+                })
+
+        except requests.exceptions.RequestException as error:
+            print("Open-Meteo location search error:", error)
+            return jsonify({
+                "error": "Location search is temporarily unavailable."
+            }), 503
+
+    suggestions.sort(
+        key=lambda item: item["name"].lower() != query.lower()
+    )
+
+    return jsonify({"suggestions": suggestions})
 
 
 @app.route("/location-details")
