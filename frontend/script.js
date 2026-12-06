@@ -85,106 +85,162 @@ $("locationInput").addEventListener("input", function () {
 
 
 
+
 async function searchLocations(query) {
-    // First try the Flask backend
+    const box = $("suggestions");
+
     try {
-        const response = await fetch(
-            `/search-location?q=${encodeURIComponent(query)}`
-        );
+        // Search the Flask backend and Photon independently.
+        const results = await Promise.allSettled([
+            fetch(`/search-location?q=${encodeURIComponent(query)}`)
+                .then(async response => {
+                    if (!response.ok) {
+                        throw new Error("Backend search failed");
+                    }
+                    const data = await response.json();
+                    return data.suggestions || [];
+                }),
 
-        const data = await response.json();
+            (async () => {
+                const params = new URLSearchParams({
+                    q: query,
+                    limit: "20",
+                    lang: "en"
+                });
 
-        if (response.ok && data.suggestions?.length) {
-            displaySuggestions(data.suggestions);
-            return;
-        }
-    } catch (error) {
-        console.warn("Backend location search unavailable:", error);
-    }
+                const response = await fetch(
+                    `https://photon.komoot.io/api/?${params}`
+                );
 
-    // Backup: Search Photon directly from the browser
-    try {
-        const params = new URLSearchParams({
-            q: query,
-            limit: "20",
-            lang: "en"
+                if (!response.ok) {
+                    throw new Error("Photon search failed");
+                }
+
+                const data = await response.json();
+
+                return (data.features || [])
+                    .map(feature => {
+                        const props = feature.properties || {};
+                        const coords = feature.geometry?.coordinates || [];
+
+                        if (coords.length < 2) return null;
+
+                        const country = String(
+                            props.country || ""
+                        ).toLowerCase();
+
+                        const countryCode = String(
+                            props.countrycode || ""
+                        ).toLowerCase();
+
+                        if (country !== "india" && countryCode !== "in") {
+                            return null;
+                        }
+
+                        const name = props.name || "";
+                        const placeType = String(
+                            props.type || ""
+                        ).toLowerCase();
+
+                        const osmKey = String(
+                            props.osm_key || ""
+                        ).toLowerCase();
+
+                        if (!name) return null;
+
+                        if (
+                            ["street", "postcode"].includes(placeType) ||
+                            (placeType === "house" &&
+                             name.toLowerCase() !== query.toLowerCase()) ||
+                            ["highway", "building"].includes(osmKey)
+                        ) {
+                            return null;
+                        }
+
+                        return {
+                            name,
+                            district: props.district || "",
+                            county: props.county || "",
+                            state: props.state || "",
+                            place_type: placeType,
+                            latitude: coords[1],
+                            longitude: coords[0]
+                        };
+                    })
+                    .filter(Boolean);
+            })()
+        ]);
+
+        let suggestions = [];
+
+        results.forEach(result => {
+            if (result.status === "fulfilled") {
+                suggestions.push(...result.value);
+            } else {
+                console.warn("Location search source failed:", result.reason);
+            }
         });
 
-        const response = await fetch(
-            `https://photon.komoot.io/api/?${params.toString()}`
-        );
+        // Remove duplicate locations.
+        const unique = new Map();
 
-        if (!response.ok) {
-            throw new Error("Photon location search failed.");
-        }
+        suggestions.forEach(location => {
+            if (
+                !location.name ||
+                !Number.isFinite(Number(location.latitude)) ||
+                !Number.isFinite(Number(location.longitude))
+            ) {
+                return;
+            }
 
-        const data = await response.json();
+            const key = [
+                location.name.trim().toLowerCase(),
+                Number(location.latitude).toFixed(4),
+                Number(location.longitude).toFixed(4)
+            ].join("|");
 
-        const suggestions = (data.features || [])
-            .map(feature => {
-                const props = feature.properties || {};
-                const coords = feature.geometry?.coordinates || [];
+            if (!unique.has(key)) {
+                unique.set(key, location);
+            }
+        });
 
-                if (coords.length < 2) return null;
+        suggestions = [...unique.values()];
 
-                const country = String(props.country || "").toLowerCase();
-                const countryCode = String(
-                    props.countrycode || ""
-                ).toLowerCase();
+        // Put exact and partial matches first.
+        const normalizedQuery = query.trim().toLowerCase();
 
-                if (country !== "india" && countryCode !== "in") {
-                    return null;
-                }
+        suggestions.sort((a, b) => {
+            const aName = a.name.toLowerCase();
+            const bName = b.name.toLowerCase();
 
-                const name = props.name || "";
-                const placeType = String(
-                    props.type || ""
-                ).toLowerCase();
+            const aScore =
+                aName === normalizedQuery ? 2 :
+                aName.includes(normalizedQuery) ? 1 : 0;
 
-                const osmKey = String(
-                    props.osm_key || ""
-                ).toLowerCase();
+            const bScore =
+                bName === normalizedQuery ? 2 :
+                bName.includes(normalizedQuery) ? 1 : 0;
 
-                if (!name || ["street", "house", "postcode"].includes(placeType)) {
-                    return null;
-                }
-
-                if (["highway", "building"].includes(osmKey)) {
-                    return null;
-                }
-
-                return {
-                    name,
-                    district: props.district || "",
-                    county: props.county || "",
-                    state: props.state || "",
-                    place_type: placeType,
-                    latitude: coords[1],
-                    longitude: coords[0]
-                };
-            })
-            .filter(Boolean);
-
-        
-suggestions.sort((a, b) =>
-    Number(b.name.toLowerCase() === query.toLowerCase()) -
-    Number(a.name.toLowerCase() === query.toLowerCase())
-);
-
+            return bScore - aScore;
+        });
 
         displaySuggestions(suggestions);
 
     } catch (error) {
         console.error("Location search error:", error);
 
+        box.replaceChildren();
+
         const item = document.createElement("div");
         item.className = "suggestion-item";
-        item.textContent = "Unable to search locations. Please try again.";
+        item.textContent =
+            "Unable to search locations. Please try again.";
 
-        $("suggestions").replaceChildren(item);
-        $("suggestions").style.display = "block";
+        box.appendChild(item);
+        box.style.display = "block";
     }
 }
+
 
 function displaySuggestions(locations) {
     const box = $("suggestions");
