@@ -165,13 +165,12 @@ async function searchLocations(query) {
             })
             .filter(Boolean);
 
-        suggestions.sort(
-            (a, b) =>
-                a.name.toLowerCase() !== query.toLowerCase() &&
-                b.name.toLowerCase() === query.toLowerCase()
-                    ? 1
-                    : 0
-        );
+        
+suggestions.sort((a, b) =>
+    Number(b.name.toLowerCase() === query.toLowerCase()) -
+    Number(a.name.toLowerCase() === query.toLowerCase())
+);
+
 
         displaySuggestions(suggestions);
 
@@ -185,6 +184,49 @@ async function searchLocations(query) {
         $("suggestions").replaceChildren(item);
         $("suggestions").style.display = "block";
     }
+}
+
+function displaySuggestions(locations) {
+    const box = $("suggestions");
+    box.replaceChildren();
+
+    if (!locations || locations.length === 0) {
+        const item = document.createElement("div");
+        item.className = "suggestion-item";
+        item.textContent = "No matching locations found";
+        box.appendChild(item);
+        box.style.display = "block";
+        return;
+    }
+
+    locations.forEach(location => {
+        const item = document.createElement("div");
+        item.className = "suggestion-item";
+
+        const name = document.createElement("div");
+        name.className = "suggestion-name";
+        name.textContent = location.name;
+
+        const details = document.createElement("div");
+        details.className = "suggestion-details";
+        details.textContent = [
+            location.district
+                ? `District: ${location.district}`
+                : location.county || "",
+            location.state || "",
+            "India"
+        ].filter(Boolean).join(" · ");
+
+        item.append(name, details);
+
+        item.addEventListener("click", () => {
+            selectLocation(location);
+        });
+
+        box.appendChild(item);
+    });
+
+    box.style.display = "block";
 }
 
 
