@@ -1,5 +1,7 @@
 
 import requests
+import threading
+import time
 from datetime import date, datetime, timedelta
 
 
@@ -11,13 +13,19 @@ WEATHER_MODEL = "era5"
 FORECAST_API_URL = "https://api.open-meteo.com/v1/forecast"
 
 
-def get_current_and_seven_day_forecast(latitude, longitude):
-    """Return current model conditions and seven local forecast days."""
-    latitude = float(latitude)
-    longitude = float(longitude)
+# Open-Meteo forecast cache
+_FORECAST_CACHE = {}
+_FORECAST_CACHE_LOCK = threading.Lock()
 
-    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
-        raise ValueError("Invalid location coordinates.")
+# Cache successful forecasts for 15 minutes
+_FORECAST_CACHE_TTL = 15 * 60
+
+# Allow cached forecasts to be used for up to 6 hours
+_FORECAST_STALE_MAX_AGE = 6 * 60 * 60
+
+
+def _fetch_current_and_seven_day_forecast(latitude, longitude):
+    """Fetch current weather and seven-day forecast from Open-Meteo."""
 
     parameters = {
         "latitude": latitude,
@@ -43,6 +51,7 @@ def get_current_and_seven_day_forecast(latitude, longitude):
         params=parameters,
         timeout=25
     )
+
     response.raise_for_status()
     payload = response.json()
 
@@ -63,6 +72,7 @@ def get_current_and_seven_day_forecast(latitude, longitude):
         raise ValueError("Current weather data is incomplete.")
 
     dates = daily.get("time") or []
+
     daily_fields = [
         "weather_code",
         "temperature_2m_max",
@@ -73,7 +83,8 @@ def get_current_and_seven_day_forecast(latitude, longitude):
     ]
 
     if len(dates) != 7 or any(
-        len(daily.get(field, [])) != 7 for field in daily_fields
+        len(daily.get(field, [])) != 7
+        for field in daily_fields
     ):
         raise ValueError("The seven-day forecast is incomplete.")
 
@@ -106,6 +117,78 @@ def get_current_and_seven_day_forecast(latitude, longitude):
     }
 
 
+def get_current_and_seven_day_forecast(latitude, longitude):
+    """
+    Return the current and seven-day forecast.
+
+    Reuse cached data for 15 minutes.
+    If Open-Meteo is unavailable, return previously cached
+    data if it is not older than 6 hours.
+    """
+
+    latitude = float(latitude)
+    longitude = float(longitude)
+
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        raise ValueError("Invalid location coordinates.")
+
+    # Group nearby coordinates to reduce unnecessary API calls.
+    cache_key = (
+        round(latitude, 2),
+        round(longitude, 2)
+    )
+
+    current_time = time.time()
+
+    # Lock prevents simultaneous requests from making
+    # repeated API calls for the same location.
+    with _FORECAST_CACHE_LOCK:
+
+        cached_entry = _FORECAST_CACHE.get(cache_key)
+
+        # Return fresh cached data if available.
+        if cached_entry:
+            cache_age = current_time - cached_entry["timestamp"]
+
+            if cache_age < _FORECAST_CACHE_TTL:
+                print("Returning cached forecast:", cache_key)
+                return cached_entry["data"]
+
+        try:
+            print("Fetching forecast from Open-Meteo:", cache_key)
+
+            forecast = _fetch_current_and_seven_day_forecast(
+                latitude,
+                longitude
+            )
+
+            # Save successful response.
+            _FORECAST_CACHE[cache_key] = {
+                "timestamp": time.time(),
+                "data": forecast
+            }
+
+            print("Forecast successfully cached:", cache_key)
+
+            return forecast
+
+        except requests.exceptions.RequestException as error:
+
+            # Use older cached data if the API is unavailable.
+            if cached_entry:
+                cache_age = time.time() - cached_entry["timestamp"]
+
+                if cache_age < _FORECAST_STALE_MAX_AGE:
+                    print(
+                        "Open-Meteo unavailable. "
+                        "Returning cached forecast:",
+                        error
+                    )
+
+                    return cached_entry["data"]
+
+            # No usable cached data is available.
+            raise
 
 def get_location_coordinates(location):
     """
