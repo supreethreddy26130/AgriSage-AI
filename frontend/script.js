@@ -84,65 +84,107 @@ $("locationInput").addEventListener("input", function () {
 });
 
 
+
 async function searchLocations(query) {
+    // First try the Flask backend
     try {
         const response = await fetch(
             `/search-location?q=${encodeURIComponent(query)}`
         );
+
         const data = await response.json();
 
+        if (response.ok && data.suggestions?.length) {
+            displaySuggestions(data.suggestions);
+            return;
+        }
+    } catch (error) {
+        console.warn("Backend location search unavailable:", error);
+    }
+
+    // Backup: Search Photon directly from the browser
+    try {
+        const params = new URLSearchParams({
+            q: query,
+            limit: "20",
+            lang: "en"
+        });
+
+        const response = await fetch(
+            `https://photon.komoot.io/api/?${params.toString()}`
+        );
+
         if (!response.ok) {
-            throw new Error(data.error || "Location search failed.");
+            throw new Error("Photon location search failed.");
         }
 
-        displaySuggestions(data.suggestions || []);
+        const data = await response.json();
+
+        const suggestions = (data.features || [])
+            .map(feature => {
+                const props = feature.properties || {};
+                const coords = feature.geometry?.coordinates || [];
+
+                if (coords.length < 2) return null;
+
+                const country = String(props.country || "").toLowerCase();
+                const countryCode = String(
+                    props.countrycode || ""
+                ).toLowerCase();
+
+                if (country !== "india" && countryCode !== "in") {
+                    return null;
+                }
+
+                const name = props.name || "";
+                const placeType = String(
+                    props.type || ""
+                ).toLowerCase();
+
+                const osmKey = String(
+                    props.osm_key || ""
+                ).toLowerCase();
+
+                if (!name || ["street", "house", "postcode"].includes(placeType)) {
+                    return null;
+                }
+
+                if (["highway", "building"].includes(osmKey)) {
+                    return null;
+                }
+
+                return {
+                    name,
+                    district: props.district || "",
+                    county: props.county || "",
+                    state: props.state || "",
+                    place_type: placeType,
+                    latitude: coords[1],
+                    longitude: coords[0]
+                };
+            })
+            .filter(Boolean);
+
+        suggestions.sort(
+            (a, b) =>
+                a.name.toLowerCase() !== query.toLowerCase() &&
+                b.name.toLowerCase() === query.toLowerCase()
+                    ? 1
+                    : 0
+        );
+
+        displaySuggestions(suggestions);
+
     } catch (error) {
+        console.error("Location search error:", error);
+
         const item = document.createElement("div");
         item.className = "suggestion-item";
-        item.textContent = error.message;
+        item.textContent = "Unable to search locations. Please try again.";
+
         $("suggestions").replaceChildren(item);
         $("suggestions").style.display = "block";
     }
-}
-
-
-function displaySuggestions(locations) {
-    const box = $("suggestions");
-    box.replaceChildren();
-
-    if (!locations.length) {
-        const item = document.createElement("div");
-        item.className = "suggestion-item";
-        item.textContent = "No matching locations found";
-        box.appendChild(item);
-        box.style.display = "block";
-        return;
-    }
-
-    locations.forEach(location => {
-        const item = document.createElement("div");
-        item.className = "suggestion-item";
-
-        const name = document.createElement("div");
-        name.className = "suggestion-name";
-        name.textContent = location.name;
-
-        const details = document.createElement("div");
-        details.className = "suggestion-details";
-        details.textContent = [
-            location.district
-                ? `District: ${location.district}`
-                : location.county || "",
-            location.state,
-            "India"
-        ].filter(Boolean).join(" · ");
-
-        item.append(name, details);
-        item.addEventListener("click", () => selectLocation(location));
-        box.appendChild(item);
-    });
-
-    box.style.display = "block";
 }
 
 
