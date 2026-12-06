@@ -2,7 +2,11 @@
 import requests
 import threading
 import time
+import json
+
 from datetime import date, datetime, timedelta
+
+from backend.services.database import get_database_connection
 
 
 # Open-Meteo Historical Weather API
@@ -10,18 +14,168 @@ WEATHER_API_URL = "https://archive-api.open-meteo.com/v1/archive"
 
 # Use ERA5-Land consistently for all five years
 WEATHER_MODEL = "era5"
+
+# Current forecast API
 FORECAST_API_URL = "https://api.open-meteo.com/v1/forecast"
 
 
-# Open-Meteo forecast cache
+# Forecast cache settings
 _FORECAST_CACHE = {}
 _FORECAST_CACHE_LOCK = threading.Lock()
 
-# Cache successful forecasts for 15 minutes
 _FORECAST_CACHE_TTL = 15 * 60
-
-# Allow cached forecasts to be used for up to 6 hours
 _FORECAST_STALE_MAX_AGE = 6 * 60 * 60
+_FORECAST_TABLE_READY = False
+
+
+def _create_forecast_cache_table():
+    """Create the persistent forecast cache table in TiDB."""
+
+    connection = get_database_connection()
+
+    if connection is None:
+        return False
+
+    cursor = None
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS weather_forecast_cache (
+                cache_key VARCHAR(50) PRIMARY KEY,
+                latitude DOUBLE NOT NULL,
+                longitude DOUBLE NOT NULL,
+                forecast_json LONGTEXT NOT NULL,
+                fetched_at DATETIME NOT NULL
+            )
+        """)
+
+        connection.commit()
+        return True
+
+    except Exception as error:
+        print("Forecast cache table error:", repr(error))
+        return False
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        connection.close()
+
+
+def _get_database_forecast(cache_key):
+    """Retrieve a saved forecast and its age from TiDB."""
+
+    connection = get_database_connection()
+
+    if connection is None:
+        return None
+
+    cursor = None
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT
+                forecast_json,
+                TIMESTAMPDIFF(
+                    SECOND,
+                    fetched_at,
+                    UTC_TIMESTAMP()
+                ) AS cache_age
+            FROM weather_forecast_cache
+            WHERE cache_key = %s
+        """, (cache_key,))
+
+        result = cursor.fetchone()
+
+        if not result:
+            return None
+
+        forecast_json, cache_age = result
+
+        if cache_age is None:
+            return None
+
+        forecast_data = json.loads(forecast_json)
+
+        return {
+            "data": forecast_data,
+            "timestamp": time.time() - max(0, cache_age),
+            "age": max(0, cache_age)
+        }
+
+    except Exception as error:
+        print("Could not read forecast cache:", repr(error))
+        return None
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        connection.close()
+
+
+def _save_database_forecast(
+    cache_key,
+    latitude,
+    longitude,
+    forecast
+):
+    """Save a successful forecast permanently in TiDB."""
+
+    connection = get_database_connection()
+
+    if connection is None:
+        return False
+
+    cursor = None
+
+    try:
+        cursor = connection.cursor()
+
+        forecast_json = json.dumps(forecast)
+
+        cursor.execute("""
+            INSERT INTO weather_forecast_cache (
+                cache_key,
+                latitude,
+                longitude,
+                forecast_json,
+                fetched_at
+            )
+            VALUES (%s, %s, %s, %s, UTC_TIMESTAMP())
+            ON DUPLICATE KEY UPDATE
+                latitude = VALUES(latitude),
+                longitude = VALUES(longitude),
+                forecast_json = VALUES(forecast_json),
+                fetched_at = UTC_TIMESTAMP()
+        """, (
+            cache_key,
+            latitude,
+            longitude,
+            forecast_json
+        ))
+
+        connection.commit()
+
+        print("Forecast saved in TiDB:", cache_key)
+
+        return True
+
+    except Exception as error:
+        connection.rollback()
+        print("Could not save forecast in TiDB:", repr(error))
+        return False
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        connection.close()
 
 
 def _fetch_current_and_seven_day_forecast(latitude, longitude):
@@ -53,6 +207,7 @@ def _fetch_current_and_seven_day_forecast(latitude, longitude):
     )
 
     response.raise_for_status()
+
     payload = response.json()
 
     current = payload.get("current") or {}
@@ -119,11 +274,12 @@ def _fetch_current_and_seven_day_forecast(latitude, longitude):
 
 def get_current_and_seven_day_forecast(latitude, longitude):
     """
-    Return the current and seven-day forecast.
+    Return current and seven-day weather forecast.
 
-    Reuse cached data for 15 minutes.
-    If Open-Meteo is unavailable, return previously cached
-    data if it is not older than 6 hours.
+    1. Check in-memory cache.
+    2. Check persistent TiDB cache.
+    3. Fetch fresh data from Open-Meteo.
+    4. If Open-Meteo fails, use saved data up to six hours old.
     """
 
     latitude = float(latitude)
@@ -134,27 +290,48 @@ def get_current_and_seven_day_forecast(latitude, longitude):
 
     # Group nearby coordinates to reduce unnecessary API calls.
     cache_key = (
-        round(latitude, 2),
-        round(longitude, 2)
+        f"{round(latitude, 2)}:{round(longitude, 2)}"
     )
 
     current_time = time.time()
 
-    # Lock prevents simultaneous requests from making
-    # repeated API calls for the same location.
     with _FORECAST_CACHE_LOCK:
 
         cached_entry = _FORECAST_CACHE.get(cache_key)
 
-        # Return fresh cached data if available.
+        # Check in-memory cache first.
         if cached_entry:
+
             cache_age = current_time - cached_entry["timestamp"]
 
             if cache_age < _FORECAST_CACHE_TTL:
-                print("Returning cached forecast:", cache_key)
+                print("Returning in-memory forecast:", cache_key)
                 return cached_entry["data"]
 
+                # Ensure the TiDB forecast cache table exists.
+        global _FORECAST_TABLE_READY
+
+        if not _FORECAST_TABLE_READY:
+            _FORECAST_TABLE_READY = _create_forecast_cache_table()
+
+        # Check persistent TiDB cache.
+        database_entry = _get_database_forecast(cache_key)
+        if database_entry:
+
+            cached_entry = database_entry
+
+            # Refresh the in-memory copy.
+            _FORECAST_CACHE[cache_key] = {
+                "timestamp": database_entry["timestamp"],
+                "data": database_entry["data"]
+            }
+
+            if database_entry["age"] < _FORECAST_CACHE_TTL:
+                print("Returning fresh TiDB forecast:", cache_key)
+                return database_entry["data"]
+
         try:
+
             print("Fetching forecast from Open-Meteo:", cache_key)
 
             forecast = _fetch_current_and_seven_day_forecast(
@@ -162,11 +339,19 @@ def get_current_and_seven_day_forecast(latitude, longitude):
                 longitude
             )
 
-            # Save successful response.
+            # Save in memory.
             _FORECAST_CACHE[cache_key] = {
                 "timestamp": time.time(),
                 "data": forecast
             }
+
+            # Save in TiDB.
+            _save_database_forecast(
+                cache_key,
+                latitude,
+                longitude,
+                forecast
+            )
 
             print("Forecast successfully cached:", cache_key)
 
@@ -174,20 +359,23 @@ def get_current_and_seven_day_forecast(latitude, longitude):
 
         except requests.exceptions.RequestException as error:
 
-            # Use older cached data if the API is unavailable.
+            print("Open-Meteo forecast request failed:", repr(error))
+
+            # Use saved forecast if it is not older than six hours.
             if cached_entry:
+
                 cache_age = time.time() - cached_entry["timestamp"]
 
                 if cache_age < _FORECAST_STALE_MAX_AGE:
+
                     print(
-                        "Open-Meteo unavailable. "
-                        "Returning cached forecast:",
-                        error
+                        "Returning saved forecast. Age in minutes:",
+                        round(cache_age / 60, 1)
                     )
 
                     return cached_entry["data"]
 
-            # No usable cached data is available.
+            # No usable saved forecast exists.
             raise
 
 def get_location_coordinates(location):
